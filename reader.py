@@ -73,16 +73,23 @@ def fetch_session_title(conn: sqlite3.Connection, session_id: str) -> str:
 def fetch_last_gen_rows(conn: sqlite3.Connection, day_start_ms: int,
                         per_model: int) -> list[tuple]:
     """各模型最近 per_model 条「已完成且有完整生成窗口」的调用行,整体按完成
-    时刻倒序:(model_id, output_tokens, first_token_at, completed_at)。
+    时刻倒序:(model_id, output_tokens, first_token_at, completed_at, ttft_ms)。
 
-    生成速率的取样口:只有 status='completed' 且两个时间戳齐全、有输出的今日
-    行才算得上真实生成窗口。按模型分区各取最近若干条,故返回行数只随当日模型
-    数增长(每模型 ≤ per_model),不随 model_usage 行数增长;多取几条是为了让
-    上层在最近一条样本不可信时能退到该模型更早的样本。
+    生成速率与首字耗时的共同取样口:只有 status='completed' 且两个时间戳
+    齐全、有输出的今日行才算得上真实生成窗口。按模型分区各取最近若干条,故
+    返回行数只随当日模型数增长(每模型 ≤ per_model),不随 model_usage 行数
+    增长;多取几条是为了让上层在最近一条样本不可信时能退到该模型更早的样本。
+
+    ttft_ms(首字耗时)取落库的 time_to_first_token_ms,缺失时以
+    first_token_at - started_at 兜底(真机核实两者逐毫秒一致);非流式调用
+    两者皆缺 → NULL,由上层 ttft_of 判为无样本。
     """
     return conn.execute(
-        "SELECT model_id, output_tokens, first_token_at, completed_at FROM ("
+        "SELECT model_id, output_tokens, first_token_at, completed_at,"
+        " ttft_ms FROM ("
         " SELECT model_id, output_tokens, first_token_at, completed_at,"
+        " COALESCE(time_to_first_token_ms, first_token_at - started_at)"
+        " AS ttft_ms,"
         " ROW_NUMBER() OVER (PARTITION BY model_id ORDER BY completed_at DESC)"
         " AS rn FROM model_usage"
         " WHERE started_at >= ? AND status = 'completed'"

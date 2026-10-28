@@ -107,36 +107,42 @@ def tmp_gen_conn(tmp_path):
     """临时库(速率取样专用):造合格行与五类应排除行,验证筛选、分区与排序。
 
     独立于 tmp_conn 的简化表——那张表没有 status/first_token_at/
-    completed_at,不动它以免牵连既有测试。
+    completed_at/time_to_first_token_ms,不动它以免牵连既有测试。
     """
     path = tmp_path / "gen_test.sqlite"
     conn = sqlite3.connect(str(path))
     conn.execute(
         "CREATE TABLE model_usage (model_id TEXT, started_at INTEGER,"
         " output_tokens INT, first_token_at INT, completed_at INT,"
-        " status TEXT)")
+        " status TEXT, time_to_first_token_ms INT)")
     start = S.today_start_ms()
     conn.executemany(
-        "INSERT INTO model_usage VALUES (?,?,?,?,?,?)",
+        "INSERT INTO model_usage VALUES (?,?,?,?,?,?,?)",
         [
-            # 模型 a 四条合格(完成时刻递增);per_model=3 时应裁掉最早那条
-            ("a", start + 1000, 300, start + 2000, start + 3000, "completed"),
-            ("a", start + 4000, 240, start + 5000, start + 6000, "completed"),
-            ("a", start + 7000, 210, start + 8000, start + 9000, "completed"),
+            # 模型 a 四条合格(完成时刻递增);per_model=3 时应裁掉最早那条;
+            # ttft 列:首条走落库值 777,其余 NULL 走 first_token-started 兜底
+            ("a", start + 1000, 300, start + 2000, start + 3000,
+             "completed", 777),
+            ("a", start + 4000, 240, start + 5000, start + 6000,
+             "completed", None),
+            ("a", start + 7000, 210, start + 8000, start + 9000,
+             "completed", None),
             ("a", start + 10000, 180, start + 11000, start + 12000,
-             "completed"),
+             "completed", None),
             # 模型 b 一条合格(整体最新)
             ("b", start + 13000, 200, start + 14000, start + 15000,
-             "completed"),
+             "completed", 1200),
             # 各排除一类:未完成 / 无首字时刻 / 无输出 / 已取消 / 昨日
-            ("running", start + 8000, 500, start + 8500, None, "running"),
-            ("no_ft", start + 8000, 500, None, start + 9000, "completed"),
+            ("running", start + 8000, 500, start + 8500, None,
+             "running", None),
+            ("no_ft", start + 8000, 500, None, start + 9000,
+             "completed", None),
             ("no_out", start + 8000, 0, start + 8500, start + 9000,
-             "completed"),
+             "completed", None),
             ("cancel", start + 8000, 500, start + 8500, start + 9000,
-             "cancelled"),
+             "cancelled", None),
             ("yesterday", start - 86400000, 999, start - 86399000,
-             start - 86398000, "completed"),
+             start - 86398000, "completed", None),
         ])
     conn.commit()
     yield conn
@@ -157,18 +163,28 @@ def test_fetch_last_gen_rows_excludes_unusable(tmp_gen_conn):
     assert {r[0] for r in rows} == {"a", "b"}
 
 
+def test_fetch_last_gen_rows_ttft_column_with_fallback(tmp_gen_conn):
+    """ttft 列取落库的 time_to_first_token_ms;缺失时退 first_token-started。"""
+    rows = reader.fetch_last_gen_rows(tmp_gen_conn, S.today_start_ms(), 10)
+    ttfts = {(r[0], r[3]): r[4] for r in rows}     # (模型, 完成时刻) → ttft
+    start = S.today_start_ms()
+    assert ttfts[("b", start + 15000)] == 1200     # 落库值直取
+    assert ttfts[("a", start + 3000)] == 777       # 落库值直取
+    assert ttfts[("a", start + 6000)] == 1000      # NULL → ft(5000)-st(4000) 兜底
+
+
 def _fill_gen_conn(path, n_rows: int, n_models: int):
     """造 n_rows 行、n_models 个模型的合格样本(完成时刻随行号递增)。"""
     conn = sqlite3.connect(str(path))
     conn.execute(
         "CREATE TABLE model_usage (model_id TEXT, started_at INTEGER,"
         " output_tokens INT, first_token_at INT, completed_at INT,"
-        " status TEXT)")
+        " status TEXT, time_to_first_token_ms INT)")
     start = S.today_start_ms()
     conn.executemany(
-        "INSERT INTO model_usage VALUES (?,?,?,?,?,?)",
+        "INSERT INTO model_usage VALUES (?,?,?,?,?,?,?)",
         [(f"m{i % n_models}", start + i * 1000, 100,
-          start + i * 1000 + 500, start + i * 1000 + 900, "completed")
+          start + i * 1000 + 500, start + i * 1000 + 900, "completed", 400)
          for i in range(n_rows)])
     conn.commit()
     return conn

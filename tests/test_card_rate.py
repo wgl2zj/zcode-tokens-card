@@ -4,6 +4,7 @@
 轮次移到 cap 行「今日 TOKENS」右侧;前三模型行各自显示速率(不带单位、字号同
 三列数值、与累计之间单空格),取该模型最后一次的读数——仍在生成(样本新鲜)
 的转红,停下来后的历史读数保持灰。速率是瞬时读数,不走 drip 池、无飘字、不补间。
+模型行速率左侧再附该模型最后一次首字耗时(小一号字同色,空间不足整段让位)。
 """
 
 import os
@@ -40,22 +41,32 @@ def test_rate_not_in_tween_keys():
     """结构保证:速率字段不在补间/池字段表里。"""
     assert "rate" not in card_mod.TWEEN_KEYS
     assert "model_rates" not in card_mod.TWEEN_KEYS
+    assert "model_ttfts" not in card_mod.TWEEN_KEYS
     assert "active_models" not in card_mod.TWEEN_KEYS
 
 
 def test_rate_never_enters_drip_pool(card):
     """反向:速率变化不产生任何池增量;池里只可能出现补间字段。"""
     card.set_data({**_day(1000), "rate": 239.0, "model_rates": {"m": 239.0},
-                   "active_models": {"m"}})
+                   "model_ttfts": {"m": 4.7}, "active_models": {"m"}})
     assert card._sched.pending() == {}
     card.set_data({**_day(1600), "rate": 500.0, "model_rates": {"m": 500.0},
-                   "active_models": {"m"}})
+                   "model_ttfts": {"m": 6.2}, "active_models": {"m"}})
     pending = card._sched.pending()
     assert pending                                   # 当日累计增量照常入池
     assert set(pending) <= set(card_mod.TWEEN_KEYS)  # 但池里没有速率
     assert card.rate == 500.0                        # 速率整值直显
     assert card.model_rates == {"m": 500.0}
+    assert card.model_ttfts == {"m": 6.2}
     assert card.active_models == {"m"}
+
+
+def test_model_ttfts_follows_set_data(card):
+    """首字耗时与速率同路:整值直显,空轮清空不残留。"""
+    card.set_data({**_day(1000), "model_ttfts": {"a": 4.7, "b": 9.0}})
+    assert card.model_ttfts == {"a": 4.7, "b": 9.0}
+    card.set_data({**_day(1600), "model_ttfts": {}})
+    assert card.model_ttfts == {}
 
 
 def test_active_models_follows_each_set_data(card):
@@ -69,13 +80,17 @@ def test_active_models_follows_each_set_data(card):
 
 
 def test_usage_page_renders_every_rate_state(card):
-    """用量页在"无速率/有速率/全空闲/活跃与历史并存/超上限/异常"下都完整渲染。"""
+    """用量页在"无速率/有速率/全空闲/活跃与历史并存/超上限/耗时缺失/异常"下都完整渲染。"""
     for extra in ({}, {"rate": 239.0, "model_rates": {"m": 239.0}},
                   {"rate": None, "model_rates": {"m": 88.0}},
                   {"rate": 150.0, "model_rates": {"m": 88.0, "n": 150.0},
                    "active_models": {"n"}},
                   {"rate": 1500.0, "model_rates": {"m": 1500.0},
-                   "active_models": {"m"}}):
+                   "active_models": {"m"}},
+                  {"rate": 239.0, "model_rates": {"m": 239.0},
+                   "model_ttfts": {"m": 4.7}},
+                  {"rate": 239.0, "model_rates": {"m": 239.0},
+                   "model_ttfts": {"m": 95.0}}):
         card.set_data({**_day(1200, count=5124), "models": [("m", 1200)],
                        **extra})
         card.grab()
@@ -136,6 +151,11 @@ _MEASURED = {
     "ref_count_old": 41,       # "0000 次" @ F_MONO 10.5(换参照之前)
     "acc_max": 60,             # "9999.9万" @ F_MONO 13.5 bold
     "rate_max": 29,            # "999+" @ F_MONO 12.5 bold
+    "acc_yi": 45,              # "6.79亿"(今日典型量级) @ F_MONO 13.5 bold
+    "acc_yi2": 53,             # "10.28亿"(>10亿 量级) @ F_MONO 13.5 bold
+    "rate_3digit": 21,         # "239"(3 位速率) @ F_MONO 12.5 bold
+    "ttft_wide": 18,           # "59s"/"10m"(最宽读数) @ F_MONO 10.5 bold
+    "ttft_typ": 12,            # "9s"(1 位秒) @ F_MONO 10.5 bold
     "tab_x_max": 166,          # 最长日期文本下的 tab 左端(12月24日 周四 15:15)
     "top_rate": 42,            # "159 t/s" @ F_MONO 10.5
     "top_error": 55,           # "数据源异常" @ F_MONO 10.5(CJK 走 Qt 回退)
@@ -195,6 +215,38 @@ def test_model_rate_column_never_overlaps_bar():
                   - card_mod.RATE_GAP - _MEASURED["rate_max"])
     bar_right = card_mod.M_TRACK_X + card_mod.M_TRACK_W
     assert group_left - bar_right >= 4
+
+
+def test_ttft_common_case_fits_beside_rate():
+    """几何锁:今日典型量级(亿级累计 45px + 3 位速率 21px)下,最宽首字耗时
+    (18px)仍放得下并留净空;改 FS_TTFT / TTFT_GAP 任一个先炸这里。"""
+    rate_right = (card_mod.M_VAL_RIGHT - _MEASURED["acc_yi"]
+                  - card_mod.RATE_GAP - _MEASURED["rate_3digit"])
+    room = rate_right - card_mod.TTFT_GAP - card_mod.TTFT_LEFT_MIN
+    assert _MEASURED["ttft_wide"] <= room
+
+
+def test_ttft_x_never_crosses_bar_and_yields_when_tight():
+    """槽位左界锁:不越占比条净空线;空间不足返回 None(整段让位)。"""
+    fit = card_mod.ttft_x(300, _MEASURED["ttft_wide"])
+    assert fit is not None
+    assert fit + _MEASURED["ttft_wide"] == 300 - card_mod.TTFT_GAP
+    assert fit >= (card_mod.M_TRACK_X + card_mod.M_TRACK_W
+                   + card_mod.TTFT_LEFT_CLEAR)
+    # 速率贴着净空线时再放任何耗时段都放不下 → 让位
+    tight_left = (card_mod.M_TRACK_X + card_mod.M_TRACK_W
+                  + card_mod.TTFT_LEFT_CLEAR + card_mod.TTFT_GAP)
+    assert card_mod.ttft_x(tight_left, 1) is None
+    assert card_mod.ttft_x(300, 0) is None
+
+
+def test_ttft_yields_only_in_extreme_combos():
+    """让位边界:超长累计(≥10亿或万级极值)叠宽速率时首字耗时让位——这是
+    约定而非缺陷;正常量级(亿级 45px + 3 位速率)必须显示,见上一条。"""
+    for acc in (_MEASURED["acc_max"], _MEASURED["acc_yi2"]):
+        rate_right = (card_mod.M_VAL_RIGHT - acc
+                      - card_mod.RATE_GAP - _MEASURED["rate_max"])
+        assert card_mod.ttft_x(rate_right, _MEASURED["ttft_typ"]) is None
 
 
 def test_bar_still_has_usable_width():

@@ -5,9 +5,10 @@
 1 = 套餐(OpenCode Go 三窗口额度)。tab 0 为默认页。
 数值显示走 drip 摊放:每段增量按其产生时长 2~4s 一跳分步释放(封顶 10 分钟)。
 两个例外都整值直显、不进池:"当前对话"行,以及生成速率(顶行当前速率 +
-模型行各自速率)——速率是瞬时读数,摊放会把它变成"假的速度"。
+模型行各自速率)与其伴生的首字耗时——都是瞬时读数,摊放会把它变成"假的速度"。
 顶行速率超 RATE_FRESH_MS 无新样本即显「空闲」;模型行显示各模型最后一次的
 读数(空闲时仍可回顾刚才多快),其中样本仍新鲜的(该模型正在生成)转红。
+模型行速率左侧再附该模型最后一次首字耗时(小一号字,空间不足时让位不画)。
 """
 
 import datetime
@@ -46,6 +47,11 @@ M_NAME_X, M_NAME_W = 32, 92
 M_TRACK_X, M_TRACK_W, M_TRACK_H = 132, 49, 6
 M_VAL_RIGHT = 282
 RATE_GAP = 7                          # 速率与累计之间的单空格宽(Consolas 12.5 实测)
+# 首字耗时槽位:贴速率左侧,左端不越占比条净空线;空间不足(超长累计+宽速率
+# 的极端组合)整段让位不画——首字耗时是辅助读数,绝不压条。
+TTFT_GAP = 4                          # 首字耗时与速率之间的间距
+TTFT_LEFT_CLEAR = 4                   # 首字耗时左端与占比条的最小净空
+TTFT_LEFT_MIN = M_TRACK_X + M_TRACK_W + TTFT_LEFT_CLEAR
 TOP_DOT = (16, 17, 8, 8)              # 呼吸灯
 TOP_TEXT_X = 38
 TOP_RIGHT = 282
@@ -101,6 +107,19 @@ def top_right_text(error: str, rate: float | None) -> str:
 def model_rate_color(active: bool) -> str:
     """模型行速率颜色:正在生成(样本仍在新鲜期)→ 红;否则灰(最后一次的读数)。"""
     return T.C_RATE_ACTIVE if active else T.C_TEXT_LABEL
+
+
+def ttft_x(rate_left: float, text_w: int) -> int | None:
+    """首字耗时槽位左端 x:右缘贴速率左侧 TTFT_GAP,左端不越占比条净空线。
+
+    空间不足(累计与速率都取到最宽的极端组合)返回 None——首字耗时让位,
+    绝不压条;正常量级(亿级累计 45px + 3 位速率 21px)下最宽读数 18px 仍
+    留 2px 净空(几何锁 tests/test_card_rate.py 锁住)。
+    """
+    right = rate_left - TTFT_GAP
+    if text_w <= 0 or right - TTFT_LEFT_MIN < text_w:
+        return None
+    return int(right - text_w)
 
 
 def tab_x(head: str | None = None) -> int:
@@ -193,6 +212,7 @@ class FloatCard(QWidget):
         self.models: list[tuple[str, int]] = []
         self.rate: float | None = None        # 顶行当前速率(tok/s);None = 空闲
         self.model_rates: dict[str, float] = {}  # 各模型最后速率(整值直显,不走池)
+        self.model_ttfts: dict[str, float] = {}  # 各模型最后首字耗时(s,同上不走池)
         self.active_models: set[str] = set()   # 仍在生成(样本新鲜)的模型 → 速率转红
         self.cur: dict | None = None   # 当前对话用量(整值直显,不走池)
         self.bar_w = [0.0, 0.0, 0.0]
@@ -263,6 +283,7 @@ class FloatCard(QWidget):
         self.cur = d.get("cur")
         self.rate = d.get("rate")
         self.model_rates = d.get("model_rates") or {}
+        self.model_ttfts = d.get("model_ttfts") or {}
         self.active_models = set(d.get("active_models") or ())
         self.reqs_text = S.fmt_count(d["count"])
         self.error_text = ""
@@ -555,14 +576,28 @@ class FloatCard(QWidget):
             p.drawText(QRect(M_VAL_RIGHT - 60, int(cy) - 9, 60, 18),
                        Qt.AlignRight | Qt.AlignVCenter, acc)
             if name:
+                rate_text = S.fmt_rate(self.model_rates.get(name))
                 rate_right = (M_VAL_RIGHT
                               - p.fontMetrics().horizontalAdvance(acc)
                               - RATE_GAP)
                 p.setPen(_color(model_rate_color(name in self.active_models)))
                 p.setFont(_font(T.F_MONO, T.FS_MI_V, True))
-                p.drawText(QRect(rate_right - 40, int(cy) - 9, 40, 18),
-                           Qt.AlignRight | Qt.AlignVCenter,
-                           S.fmt_rate(self.model_rates.get(name)))
+                rate_left = (rate_right
+                             - p.fontMetrics().horizontalAdvance(rate_text))
+                p.drawText(QRect(rate_left, int(cy) - 9,
+                                 rate_right - rate_left, 18),
+                           Qt.AlignRight | Qt.AlignVCenter, rate_text)
+                # 首字耗时:速率左侧的辅助读数,小一号、同色(活跃红/历史灰);
+                # 空间不足的极端组合整段让位不画(ttft_x 返回 None),绝不压条。
+                ttft = self.model_ttfts.get(name)
+                ttft_text = S.fmt_ttft(ttft)
+                if ttft_text:
+                    p.setFont(_font(T.F_MONO, T.FS_TTFT, True))
+                    w = p.fontMetrics().horizontalAdvance(ttft_text)
+                    tx = ttft_x(rate_left, w)
+                    if tx is not None:
+                        p.drawText(QRect(tx, int(cy) - 9, w, 18),
+                                   Qt.AlignRight | Qt.AlignVCenter, ttft_text)
 
     # —— tab 1:套餐额度(OpenCode Go 三窗口) ——
     def _quota_status(self, stale: bool) -> tuple[str, str]:

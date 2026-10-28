@@ -1,4 +1,4 @@
-"""stats 纯函数单测:单位换算边界值、聚合、TOP3、占比、日期基准、生成速率。"""
+"""stats 纯函数单测:单位换算边界值、聚合、TOP3、占比、日期基准、生成速率、首字耗时。"""
 
 import datetime
 
@@ -60,7 +60,7 @@ def test_shares():
     assert S.shares([]) == []
 
 
-# —— 生成速率口径 ——
+# —— 生成速率与首字耗时口径 ——
 
 def test_speed_of_uses_generation_window_not_duration():
     """分母取 completed-first_token(真实生成窗口),不能退化成整轮时长。
@@ -83,19 +83,60 @@ def test_speed_of_rejects_untrustworthy_samples():
     assert S.speed_of(500, 1_000_000, 1_001_000) is not None  # 正常样本
 
 
+def test_ttft_of_validity_bounds():
+    """缺失/≤0 → 无样本;正常值换算秒;超上限(排队卡死类)判异常。"""
+    assert S.ttft_of(None) is None
+    assert S.ttft_of(0) is None
+    assert S.ttft_of(-5) is None
+    assert S.ttft_of(4_765) == pytest.approx(4.765)
+    assert S.ttft_of(600_000) == pytest.approx(600.0)   # 上限内照常收
+    assert S.ttft_of(600_001) is None
+
+
+def test_fmt_ttft_seconds_minutes_and_blank():
+    """无样本留空(不占位);秒取整;≥60s 换算分钟并钳上限。"""
+    assert S.fmt_ttft(None) == ""
+    assert S.fmt_ttft(4.0) == "4s"
+    assert S.fmt_ttft(15.2) == "15s"
+    assert S.fmt_ttft(59.9) == "59s"
+    assert S.fmt_ttft(60.0) == "1m"
+    assert S.fmt_ttft(95.0) == "2m"
+    assert S.fmt_ttft(600.0) == "10m"
+    assert S.fmt_ttft(3_600.0) == "10m"    # 显示兜底钳制(数据侧已滤)
+
+
 def test_gen_rates_latest_and_per_model():
     """顶行取最近一次可信样本;各模型各取自己最近一次(多模型可并行)。"""
     now = 1_000_000
     rows = [                                    # 已按 completed_at 倒序
-        ("b", 200, now - 5_000, now - 4_000),   # 最近:b 200/1s
-        ("a", 300, now - 9_000, now - 6_000),   # a 300/3s
-        ("a", 999, now - 30_000, now - 20_000),  # a 更早,不得覆盖上面那条
+        ("b", 200, now - 5_000, now - 4_000, 4_800),   # 最近:b 200/1s
+        ("a", 300, now - 9_000, now - 6_000, 7_200),   # a 300/3s
+        ("a", 999, now - 30_000, now - 20_000, None),  # a 更早,不得覆盖上面
     ]
-    latest, last, active = S.gen_rates(rows, now, fresh_ms=60_000)
+    latest, last, active, ttfts = S.gen_rates(rows, now, fresh_ms=60_000)
     assert latest == pytest.approx(200.0)
     assert last["a"] == pytest.approx(100.0)
     assert last["b"] == pytest.approx(200.0)
     assert active == {"a", "b"}
+    assert ttfts["a"] == pytest.approx(7.2)     # 首字耗时同样取各自最近样本
+    assert ttfts["b"] == pytest.approx(4.8)     # 缺失(None)不得覆盖已有样本
+
+
+def test_gen_rates_ttft_independent_of_speed_trust():
+    """速率与首字耗时各自独立判定:速率坏样本不牵连同行的首字耗时,反之亦然。"""
+    now = 1_000_000
+    rows = [
+        # 生成窗口 50ms → 速率坏样本;ttft 正常 → 应被取到
+        ("a", 300, now - 5_000, now - 4_950, 4_700),
+        # 速率好,ttft 缺(非流式调用)
+        ("a", 240, now - 9_000, now - 8_000, None),
+        # 更早一条:速率备用,ttft 也备用
+        ("a", 120, now - 20_000, now - 19_000, 2_500),
+    ]
+    latest, last, active, ttfts = S.gen_rates(rows, now, fresh_ms=60_000)
+    assert latest == pytest.approx(240.0)        # 速率退到第二条
+    assert last["a"] == pytest.approx(240.0)
+    assert ttfts == {"a": pytest.approx(4.7)}    # 首字耗时取第一条不回退
 
 
 def test_gen_rates_keeps_last_rate_after_idle():
@@ -105,36 +146,38 @@ def test_gen_rates_keeps_last_rate_after_idle():
     回顾刚才各模型跑多快;是否还在跑由 active 集合标记。
     """
     now = 1_000_000
-    rows = [("a", 300, now - 200_000, now - 190_000)]
-    latest, last, active = S.gen_rates(rows, now, fresh_ms=60_000)
+    rows = [("a", 300, now - 200_000, now - 190_000, 5_000)]
+    latest, last, active, ttfts = S.gen_rates(rows, now, fresh_ms=60_000)
     assert latest is None                        # 顶行:空闲
     assert last["a"] == pytest.approx(300 / 10)  # 模型行:最后的读数
     assert active == set()
+    assert ttfts["a"] == pytest.approx(5.0)      # 首字耗时同口径:过期仍回顾
 
 
 def test_gen_rates_active_boundary():
     """新鲜期边界:期内(含恰好到期)进 active,超 1ms 不进。"""
     now = 1_000_000
-    rows = [("fresh", 100, now - 61_000, now - 60_000),   # 恰 60s
-            ("stale", 100, now - 61_001, now - 60_001)]   # 超 1ms
-    latest, last, active = S.gen_rates(rows, now, fresh_ms=60_000)
+    rows = [("fresh", 100, now - 61_000, now - 60_000, 1_000),   # 恰 60s
+            ("stale", 100, now - 61_001, now - 60_001, 1_000)]   # 超 1ms
+    latest, last, active, _ttfts = S.gen_rates(rows, now, fresh_ms=60_000)
     assert latest == pytest.approx(100.0)
     assert active == {"fresh"}
     assert set(last) == {"fresh", "stale"}
 
 
 def test_gen_rates_skips_bad_samples_and_empty():
-    """坏样本退到该模型更早的候选;无行时三项全空。"""
+    """坏样本退到该模型更早的候选;无行时四项全空。"""
     now = 1_000_000
-    assert S.gen_rates([], now, fresh_ms=60_000) == (None, {}, set())
+    assert S.gen_rates([], now, fresh_ms=60_000) == (None, {}, set(), {})
     rows = [
-        ("a", 300, now - 5_000, now - 4_950),   # 窗口 50ms → 坏样本
-        ("a", 240, now - 9_000, now - 8_000),   # 240/1s → 应被取到
+        ("a", 300, now - 5_000, now - 4_950, None),   # 窗口 50ms → 坏样本
+        ("a", 240, now - 9_000, now - 8_000, 4_000),  # 240/1s → 应被取到
     ]
-    latest, last, active = S.gen_rates(rows, now, fresh_ms=60_000)
+    latest, last, active, ttfts = S.gen_rates(rows, now, fresh_ms=60_000)
     assert latest == pytest.approx(240.0)
     assert last["a"] == pytest.approx(240.0)
     assert active == {"a"}
+    assert ttfts == {"a": pytest.approx(4.0)}
 
 
 def test_fmt_rate_idle_clamp_and_unit():

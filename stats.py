@@ -9,6 +9,9 @@ RATE_MIN_WINDOW_MS = 100      # 生成窗口短于此值视为异常样本(防�
 RATE_MAX_TOK_S = 2000.0       # 速度上限,超过视为异常样本
 RATE_MAX_SHOWN = 999          # 显示钳制上限(槽位有限,超过显示 "999+")
 
+# —— 首字耗时口径 ——
+TTFT_MAX_MS = 600_000         # 首字耗时上限,超过视为异常样本(排队卡死等)
+
 
 def cny(v: float) -> str:
     """中文进制单位:≥1亿 → X.XX亿;≥1万 → X.X万;否则千分位整数。"""
@@ -91,37 +94,71 @@ def speed_of(output: int, first_token_at, completed_at,
     return v if v <= max_tok_s else None
 
 
+def ttft_of(ttft_ms, max_ms: int = TTFT_MAX_MS) -> float | None:
+    """单次调用的首字耗时(秒);样本不可信返回 None。
+
+    取 ZCode 落库的 time_to_first_token_ms(真机核实与 first_token_at -
+    started_at 逐毫秒一致);缺失或 ≤0 视为无样本(非流式调用不记首字,
+    实测约 1/4 的完成调用如此),超过 max_ms 视为上游写入异常。
+    """
+    if not ttft_ms or ttft_ms <= 0:
+        return None
+    return ttft_ms / 1000.0 if ttft_ms <= max_ms else None
+
+
+def fmt_ttft(v: float | None, max_min: int = 10) -> str:
+    """首字耗时显示:无样本 → ""(模型行不占位,区别于速率的「空闲」)。
+
+    <60s 取整秒("9s"/"15s");≥60s 换算分钟并钳在 max_min("1m"~"10m")。
+    槽位按最宽读数 "59s"/"10m"(F_MONO 10.5 bold 实测 18px)设计;超过
+    上限的样本在 ttft_of 已按异常滤掉,这里的钳制只是兜底。
+    """
+    if v is None:
+        return ""
+    if v < 60:
+        return f"{int(v)}s"
+    return f"{min(max_min, round(v / 60))}m"
+
+
 def gen_rates(rows, now_ms: float, fresh_ms: int,
               min_window_ms: int = RATE_MIN_WINDOW_MS,
-              max_tok_s: float = RATE_MAX_TOK_S
-              ) -> tuple[float | None, dict[str, float], set[str]]:
-    """(顶行当前速率, 各模型最后速率, 正在生成的模型集合)。
+              max_tok_s: float = RATE_MAX_TOK_S,
+              max_ttft_ms: int = TTFT_MAX_MS
+              ) -> tuple[float | None, dict[str, float], set[str],
+                         dict[str, float]]:
+    """(顶行当前速率, 各模型最后速率, 正在生成的模型集合, 各模型最后首字耗时)。
 
-    rows 为 (model_id, output, first_token_at, completed_at) 序列,须按
-    completed_at 倒序,且每个模型给出最近若干条候选(reader.fetch_last_gen_rows)。
-    每个模型各取自己最近一次可信样本——多模型可并行生成,不是"最近一条通吃";
-    候选里最近一条不可信时退到该模型更早的候选。
+    rows 为 (model_id, output, first_token_at, completed_at, ttft_ms) 序列,
+    须按 completed_at 倒序,且每个模型给出最近若干条候选
+    (reader.fetch_last_gen_rows)。每个模型各取自己最近一次可信样本——多模型
+    可并行生成,不是"最近一条通吃";候选里最近一条不可信时退到该模型更早的
+    候选。速率与首字耗时同源不同口径:同一候选行里各自独立判定——速率坏的
+    行首字耗时未必坏(反之亦然),互不牵连。
 
     两个口径分开:顶行当前速率只在新鲜期(fresh_ms)内取,超期返回 None(显示
     "空闲");各模型速率是"最后一次"的读数,不限新鲜期——空闲时仍可回顾刚才
-    跑多快,是否还在跑由 active 集合标记(样本仍在新鲜期内)。
+    跑多快,是否还在跑由 active 集合标记(样本仍在新鲜期内)。首字耗时与各
+    模型速率同口径(最后读数,不限新鲜期),显示颜色也跟随同一 active 集合。
     """
     last: dict[str, float] = {}
+    ttfts: dict[str, float] = {}
     active: set[str] = set()
     latest: float | None = None
-    for mid, output, first_token_at, completed_at in rows:
-        if mid in last:
-            continue                        # 该模型已取到最近可信样本
-        v = speed_of(output, first_token_at, completed_at,
-                     min_window_ms, max_tok_s)
-        if v is None:
-            continue                        # 坏样本:退到该模型更早的候选
-        last[mid] = v
-        if now_ms - completed_at <= fresh_ms:
-            active.add(mid)
-            if latest is None:
-                latest = v                  # 倒序:第一条新鲜可信样本即全局最新
-    return latest, last, active
+    for mid, output, first_token_at, completed_at, ttft_ms in rows:
+        if mid not in last:
+            v = speed_of(output, first_token_at, completed_at,
+                         min_window_ms, max_tok_s)
+            if v is not None:
+                last[mid] = v
+                if now_ms - completed_at <= fresh_ms:
+                    active.add(mid)
+                    if latest is None:
+                        latest = v              # 倒序:第一条新鲜可信样本即全局最新
+        if mid not in ttfts:
+            t = ttft_of(ttft_ms, max_ttft_ms)
+            if t is not None:
+                ttfts[mid] = t
+    return latest, last, active, ttfts
 
 
 def fmt_rate(v: float | None, unit: str = "",

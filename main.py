@@ -339,12 +339,13 @@ class App:
             start = S.today_start_ms()
             d = S.aggregate(reader.fetch_day_rows(self.conn, start))
             d["models"] = reader.fetch_top_models(self.conn, start, 3)
-            # 生成速率:每个模型取固定条数候选(返回行数只随模型数增长,不随表
-            # 增长);只算 output,与含缓存的"今日总量"口径不同,故单独取数
+            # 生成速率 + 首字耗时:每个模型取固定条数候选(返回行数只随模型数
+            # 增长,不随表增长);只算 output,与含缓存的"今日总量"口径不同,
+            # 故单独取数
             gen = reader.fetch_last_gen_rows(self.conn, start,
                                              RATE_MODEL_CANDIDATES)
             (d["rate"], d["model_rates"],
-             d["active_models"]) = S.gen_rates(
+             d["active_models"], d["model_ttfts"]) = S.gen_rates(
                 gen, time.time() * 1000, RATE_FRESH_MS)
             d["cur"] = self._current_session()
             self.card.set_data(d)
